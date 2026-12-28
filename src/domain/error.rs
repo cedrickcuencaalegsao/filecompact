@@ -1,34 +1,50 @@
 use super::format::Format;
 
-/// Errors raised by the domain, the use case or an adapter.
+/// Errors returned by [`crate::compress`].
 ///
-/// Adapters convert third-party errors into these variants.
+/// Third-party codec and parser errors are mapped into these variants so callers
+/// never depend on internal adapter crates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DomainError {
-    /// The input is larger than `max_input_bytes`.
-    InputTooLarge { size: u64, limit: u64 },
-    /// The expanded contents are larger than `max_decompressed_bytes`.
-    DecompressedSizeTooLarge { size: u64, limit: u64 },
-    /// The image exceeds a width, height or pixel limit.
+    /// The input is larger than [`crate::Options::max_input_bytes`].
+    InputTooLarge {
+        /// Actual input size, in bytes.
+        size: u64,
+        /// Configured maximum input size, in bytes.
+        limit: u64,
+    },
+    /// The expanded contents are larger than [`crate::Options::max_decompressed_bytes`].
+    DecompressedSizeTooLarge {
+        /// Declared or observed expanded size, in bytes.
+        size: u64,
+        /// Configured maximum expanded size, in bytes.
+        limit: u64,
+    },
+    /// The image exceeds a width, height, or pixel-count limit.
     ImageDimensionsTooLarge {
+        /// Detected image width, in pixels.
         width: u32,
+        /// Detected image height, in pixels.
         height: u32,
+        /// Configured maximum width, in pixels.
         max_width: u32,
+        /// Configured maximum height, in pixels.
         max_height: u32,
+        /// Configured maximum total pixel area (`width * height`).
         max_pixels: u64,
     },
-    /// The contents are not a supported format.
+    /// The contents do not match any supported format.
     UnsupportedFormat,
-    /// The format is known, but its Cargo feature is disabled.
+    /// The format was recognized, but its Cargo feature is disabled.
     FormatDisabled(Format),
     /// The document is signed or encrypted and will not be rewritten.
     SignedOrEncryptedDocument,
-    /// The file is truncated, malformed or corrupt.
+    /// The file is truncated, malformed, or corrupt.
     InvalidFile(String),
-    /// The options are out of range or contradictory.
+    /// One or more fields in [`crate::Options`] are out of range or zero.
     InvalidOptions(String),
-    /// Compression failed for another reason.
+    /// Compression failed inside an encoder or rewriter.
     CompressionFailed(String),
 }
 

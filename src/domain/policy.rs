@@ -1,13 +1,30 @@
 use super::error::DomainError;
 
-/// How aggressively to compress. Lossless is the default.
+/// How aggressively to compress. [`Mode::Lossless`] is the default.
+///
+/// # Examples
+///
+/// ```
+/// use filecompact::{Mode, Options};
+///
+/// assert_eq!(Options::default().mode, Mode::Lossless);
+///
+/// let lossy = Options {
+///     mode: Mode::Lossy { quality: 75 },
+///     ..Options::default()
+/// };
+/// assert_eq!(lossy.mode, Mode::Lossy { quality: 75 });
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Mode {
-    /// Shrink the file without changing its content.
+    /// Shrink the file without altering its visual or document content.
     #[default]
     Lossless,
-    /// Allow some quality loss. `quality` ranges from 1 (smallest) to 100 (best).
-    Lossy { quality: u8 },
+    /// Allow quality loss in exchange for smaller files.
+    Lossy {
+        /// Target quality from `1` (smallest) to `100` (highest quality).
+        quality: u8,
+    },
 }
 
 /// Lowest valid lossy quality.
@@ -95,7 +112,7 @@ impl CompressionPolicy {
         Ok(())
     }
 
-    /// Rejects images over the width, height or pixel limits.
+    /// Rejects images over the width, height or total pixel limit.
     pub fn check_image_dimensions(&self, width: u32, height: u32) -> Result<(), DomainError> {
         let pixels = u64::from(width) * u64::from(height);
         if width > self.max_width || height > self.max_height || pixels > self.max_pixels {

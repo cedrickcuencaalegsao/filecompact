@@ -1,13 +1,17 @@
 [package]
 name = "filecompact"
-version = "0.4.0"
+version = "1.0.0"
 edition = "2024"
-description = "Lossless PNG compression, with more image and document formats planned"
+rust-version = "1.94"
+description = "Shrink PNG, JPEG, WebP, PDF, DOCX, XLSX, and PPTX files without changing their format"
 license = "Apache-2.0"
 readme = "README.md"
+homepage = "https://github.com/cedrickcuencaalegsao/filecompact"
 repository = "https://github.com/cedrickcuencaalegsao/filecompact.git"
-keywords = ["compression", "image", "png", "optimize"]
+documentation = "https://docs.rs/filecompact"
+keywords = ["compression", "image", "pdf", "office", "optimize"]
 categories = ["compression", "multimedia::images"]
+exclude = ["fuzz/", ".github/"]
 
 [dependencies]
 oxipng = { version = "10.2.1", default-features = false, optional = true }

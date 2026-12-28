@@ -1,6 +1,6 @@
 # filecompact Roadmap
 
-Version 0.1 covers both images and documents. Work through the milestones in order, since the document code depends on the image code.
+Version 1.0 covers both images and documents. Work through the milestones in order, since the document code depends on the image code.
 
 ## Milestone 1: Foundation
 
@@ -33,14 +33,14 @@ Version 0.1 covers both images and documents. Work through the milestones in ord
 - [x] Downsample supported embedded images in lossy mode
 - [x] Skip unsupported color spaces, masks and encodings
 
-## Milestone 5: Release 0.1.0
+## Milestone 5: Release 1.0.0
 
-- [ ] Test each format with real-world and malformed files
-- [ ] Fuzz the file parsers
-- [ ] Write API docs and examples
-- [ ] Check dependency licenses
-- [ ] Complete `Cargo.toml` metadata
-- [ ] Run `cargo publish --dry-run`, then publish
+- [x] Test each format with real-world and malformed files
+- [x] Fuzz the file parsers
+- [x] Write API docs and examples
+- [x] Check dependency licenses
+- [x] Complete `Cargo.toml` metadata
+- [ ] Run `cargo publish --dry-run`, then publish (`cargo publish --dry-run` passed for 1.0.0; ready to run `cargo publish` when you want to release)
 
 ## Later ideas
 
