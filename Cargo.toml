@@ -1,6 +1,6 @@
 [package]
 name = "filecompact"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Lossless PNG compression, with more image and document formats planned"
 license = "Apache-2.0"
@@ -15,6 +15,7 @@ png = { version = "0.18", optional = true }
 color_quant = { version = "1.1", optional = true }
 smallpeg = { version = "0.18", optional = true }
 webp-turbo = { version = "0.1", optional = true }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"], optional = true }
 
 [features]
 default = ["png", "jpeg", "webp", "pdf", "office"]
@@ -22,4 +23,10 @@ png = ["dep:oxipng", "dep:png", "dep:color_quant"]
 jpeg = ["dep:smallpeg"]
 webp = ["dep:webp-turbo"]
 pdf = ["png", "jpeg"]
-office = ["png", "jpeg"]
+office = ["dep:zip", "png", "jpeg"]
+
+[dev-dependencies]
+# Inspects rewritten Office (ZIP) containers in integration tests.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+# Gives flate2 (via zip) a pure-Rust zlib backend even when no default feature is enabled.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

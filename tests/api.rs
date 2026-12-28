@@ -827,3 +827,330 @@ fn webp_reports_disabled_feature() {
         Error::FormatDisabled(Format::Webp)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Milestone 3: Office documents
+// ---------------------------------------------------------------------------
+
+/// Builds a ZIP archive with stored (uncompressed) entries and correct CRCs.
+/// Each entry is (name, data, general-purpose flags).
+fn stored_zip_flagged(entries: &[(&str, &[u8], u16)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for &(name, data, flags) in entries {
+        let offset = out.len() as u32;
+        let name = name.as_bytes();
+        let crc = crc32(data);
+        let size = data.len() as u32;
+
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&[0; 4]); // time, date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&flags.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&[0; 4]);
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&[0; 6]); // extra, comment, disk
+        central.extend_from_slice(&[0; 2]); // internal attrs
+        central.extend_from_slice(&[0; 4]); // external attrs
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    let count = entries.len() as u16;
+    out.extend(central);
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn stored_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let flagged: Vec<(&str, &[u8], u16)> = entries
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_slice(), 0))
+        .collect();
+    stored_zip_flagged(&flagged)
+}
+
+const FIXTURE_PNG: &[u8] = include_bytes!("fixtures/photo.png");
+const FIXTURE_JPG: &[u8] = include_bytes!("fixtures/photo.jpg");
+
+/// (format, main part, media directory) for each Office format.
+const OFFICE_KINDS: [(Format, &str, &str); 3] = [
+    (Format::Docx, "word/document.xml", "word/media/"),
+    (Format::Xlsx, "xl/workbook.xml", "xl/media/"),
+    (Format::Pptx, "ppt/presentation.xml", "ppt/media/"),
+];
+
+fn entry(name: &str, data: &[u8]) -> (String, Vec<u8>) {
+    (name.to_owned(), data.to_vec())
+}
+
+/// A minimal OOXML package with an embedded PNG and JPEG, plus extra entries.
+fn office_parts(
+    main_part: &str,
+    media_dir: &str,
+    extra: &[(String, Vec<u8>)],
+) -> Vec<(String, Vec<u8>)> {
+    let (dir, file) = main_part.rsplit_once('/').unwrap();
+    let mut parts = vec![
+        entry(
+            "[Content_Types].xml",
+            b"<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"png\" ContentType=\"image/png\"/><Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/></Types>",
+        ),
+        entry(
+            "_rels/.rels",
+            b"<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>",
+        ),
+        entry(main_part, b"<?xml version=\"1.0\"?><root>filecompact office fixture</root>"),
+        entry(&format!("{dir}/_rels/{file}.rels"), b"<?xml version=\"1.0\"?><Relationships/>"),
+        entry(&format!("{media_dir}image1.png"), FIXTURE_PNG),
+        entry(&format!("{media_dir}image2.jpeg"), FIXTURE_JPG),
+    ];
+    parts.extend_from_slice(extra);
+    parts
+}
+
+fn office_with_images(main_part: &str, media_dir: &str, extra: &[(String, Vec<u8>)]) -> Vec<u8> {
+    stored_zip(&office_parts(main_part, media_dir, extra))
+}
+
+#[cfg(feature = "office")]
+/// Reads every entry of a ZIP archive as (name, decompressed bytes), checking CRCs.
+fn read_zip_entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    use std::io::Read;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("valid ZIP");
+    (0..archive.len())
+        .map(|i| {
+            let mut e = archive.by_index(i).expect("readable entry");
+            let name = e.name().expect("utf-8 name").into_owned();
+            let mut data = Vec::new();
+            e.read_to_end(&mut data).expect("entry CRC ok");
+            (name, data)
+        })
+        .collect()
+}
+
+#[cfg(feature = "office")]
+#[test]
+fn office_lossless_and_lossy_shrink_embedded_images_in_place() {
+    for (format, main_part, media_dir) in OFFICE_KINDS {
+        let input = office_with_images(main_part, media_dir, &[]);
+        let before = read_zip_entries(&input);
+        assert_eq!(before.len(), 6);
+        for mode in [Mode::Lossless, Mode::Lossy { quality: 60 }] {
+            let out = compress(
+                &input,
+                &Options {
+                    mode,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(out.format, format, "{format:?} {mode:?}");
+            assert!(out.changed, "{format:?} {mode:?} should shrink");
+            assert!(out.data.len() < input.len(), "{format:?} {mode:?}");
+            assert_eq!(out.compressed_size, out.data.len());
+            assert_eq!(out.original_size, input.len());
+
+            let after = read_zip_entries(&out.data);
+            let names_before: Vec<_> = before.iter().map(|(n, _)| n.clone()).collect();
+            let names_after: Vec<_> = after.iter().map(|(n, _)| n.clone()).collect();
+            assert_eq!(names_before, names_after, "entry names and order preserved");
+
+            let png_name = format!("{media_dir}image1.png");
+            let jpg_name = format!("{media_dir}image2.jpeg");
+            for ((name, old), (_, new)) in before.iter().zip(after.iter()) {
+                if *name == png_name {
+                    assert!(new.len() < old.len(), "{name} should be smaller");
+                    assert!(new.starts_with(b"\x89PNG\r\n\x1a\n"), "{name} stays PNG");
+                } else if *name == jpg_name {
+                    assert!(new.len() < old.len(), "{name} should be smaller");
+                    assert!(new.starts_with(b"\xff\xd8"), "{name} stays JPEG");
+                } else {
+                    assert_eq!(old, new, "non-image part {name} must be preserved");
+                }
+            }
+
+            // Compressing the output again never grows it and keeps the format.
+            let again = compress(&out.data, &Options::default()).unwrap();
+            assert!(again.data.len() <= out.data.len());
+            assert_eq!(again.format, format);
+        }
+    }
+}
+
+#[cfg(feature = "office")]
+#[test]
+fn office_without_compressible_media_is_returned_unchanged() {
+    for (format, main_part, _) in OFFICE_KINDS {
+        let input = stored_zip(&[
+            entry("[Content_Types].xml", b"<Types/>"),
+            entry(main_part, b"<root/>"),
+        ]);
+        let out = compress(&input, &Options::default()).unwrap();
+        assert_eq!(out.format, format);
+        assert!(!out.changed);
+        assert_eq!(out.data, input);
+    }
+}
+
+#[cfg(feature = "office")]
+#[test]
+fn office_rejects_signed_and_encrypted_packages() {
+    for (_, main_part, media_dir) in OFFICE_KINDS {
+        let signed = office_with_images(
+            main_part,
+            media_dir,
+            &[entry("_xmlsignatures/sig1.xml", b"<Signature/>")],
+        );
+        assert_eq!(
+            compress(&signed, &Options::default()).unwrap_err(),
+            Error::SignedOrEncryptedDocument
+        );
+
+        let mut parts = office_parts(main_part, media_dir, &[]);
+        let mut flagged: Vec<(&str, &[u8], u16)> = parts
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_slice(), 0))
+            .collect();
+        // Mark the embedded PNG entry as encrypted (general purpose bit 0).
+        let png_index = flagged
+            .iter()
+            .position(|(n, _, _)| n.starts_with(media_dir))
+            .unwrap();
+        flagged[png_index].2 = 1;
+        let encrypted = stored_zip_flagged(&flagged);
+        parts.clear();
+        assert_eq!(
+            compress(&encrypted, &Options::default()).unwrap_err(),
+            Error::SignedOrEncryptedDocument
+        );
+    }
+    let ole = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\0\0\0\0".to_vec();
+    assert_eq!(
+        compress(&ole, &Options::default()).unwrap_err(),
+        Error::SignedOrEncryptedDocument
+    );
+}
+
+#[cfg(feature = "office")]
+#[test]
+fn office_rejects_path_traversal_and_unsafe_entry_names() {
+    for (_, main_part, media_dir) in OFFICE_KINDS {
+        for bad in [
+            "../evil.png",
+            "word/../../evil.xml",
+            "/etc/passwd",
+            "word\\media\\image1.png",
+            "C:/temp/a.xml",
+        ] {
+            let input = office_with_images(main_part, media_dir, &[entry(bad, b"payload")]);
+            match compress(&input, &Options::default()) {
+                Err(Error::InvalidFile(_)) => {}
+                other => panic!("{bad:?} in {main_part}: expected InvalidFile, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[cfg(feature = "office")]
+#[test]
+fn office_rejects_duplicate_entry_names() {
+    for (_, main_part, media_dir) in OFFICE_KINDS {
+        let dup = entry(&format!("{media_dir}image1.png"), FIXTURE_PNG);
+        let input = office_with_images(main_part, media_dir, &[dup]);
+        match compress(&input, &Options::default()) {
+            Err(Error::InvalidFile(msg)) => assert!(msg.contains("duplicate"), "{msg}"),
+            other => panic!("expected duplicate rejection, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(feature = "office")]
+#[test]
+fn office_enforces_decompressed_size_limit() {
+    for (_, main_part, media_dir) in OFFICE_KINDS {
+        let input = office_with_images(main_part, media_dir, &[]);
+        let total: u64 = read_zip_entries(&input)
+            .iter()
+            .map(|(_, d)| d.len() as u64)
+            .sum();
+        let options = Options {
+            max_decompressed_bytes: total - 1,
+            ..Default::default()
+        };
+        match compress(&input, &options) {
+            Err(Error::DecompressedSizeTooLarge { size, limit }) => {
+                assert_eq!(size, total);
+                assert_eq!(limit, total - 1);
+            }
+            other => panic!("expected DecompressedSizeTooLarge, got {other:?}"),
+        }
+        let ok = Options {
+            max_decompressed_bytes: total,
+            ..Default::default()
+        };
+        assert!(compress(&input, &ok).unwrap().changed);
+    }
+}
+
+#[cfg(feature = "office")]
+#[test]
+fn office_rejects_zip_bomb_with_declared_huge_size() {
+    let bomb = zip(&[
+        ZipSpec {
+            name: "[Content_Types].xml",
+            uncompressed: 10,
+            flags: 0,
+        },
+        ZipSpec {
+            name: "ppt/presentation.xml",
+            uncompressed: 10,
+            flags: 0,
+        },
+        ZipSpec {
+            name: "ppt/media/image1.png",
+            uncompressed: 0xFFFF_FFF0,
+            flags: 0,
+        },
+    ]);
+    assert!(matches!(
+        compress(&bomb, &Options::default()).unwrap_err(),
+        Error::DecompressedSizeTooLarge { .. }
+    ));
+}
+
+#[cfg(not(feature = "office"))]
+#[test]
+fn office_reports_disabled_feature() {
+    for (format, main_part, media_dir) in OFFICE_KINDS {
+        let input = office_with_images(main_part, media_dir, &[]);
+        assert_eq!(
+            compress(&input, &Options::default()).unwrap_err(),
+            Error::FormatDisabled(format)
+        );
+    }
+}

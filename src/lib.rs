@@ -109,16 +109,24 @@ pub fn compress(input: &[u8], options: &Options) -> Result<Output, Error> {
     let jpeg = infrastructure::image::jpeg::JpegCompressor;
     #[cfg(feature = "webp")]
     let webp = infrastructure::image::webp::WebpCompressor;
+    #[cfg(feature = "office")]
+    let office_images: [&dyn Compressor; 2] = [&png, &jpeg];
+    #[cfg(feature = "office")]
+    let office = infrastructure::document::office::OfficeCompressor::new(&office_images);
+
     let compressors: [&dyn Compressor;
         cfg!(feature = "png") as usize
             + cfg!(feature = "jpeg") as usize
-            + cfg!(feature = "webp") as usize] = [
+            + cfg!(feature = "webp") as usize
+            + cfg!(feature = "office") as usize] = [
         #[cfg(feature = "png")]
         &png,
         #[cfg(feature = "jpeg")]
         &jpeg,
         #[cfg(feature = "webp")]
         &webp,
+        #[cfg(feature = "office")]
+        &office,
     ];
 
     let result = CompressFile::new(&detector, &compressors).execute(input, &policy)?;

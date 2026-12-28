@@ -22,8 +22,8 @@ Version 0.1 covers both images and documents. Work through the milestones in ord
 
 ## Milestone 3: Office documents
 
-- [ ] Read and rewrite the ZIP container safely
-- [ ] Optimize embedded PNG and JPEG files without renaming them
+- [x] Read and rewrite the ZIP container safely
+- [x] Optimize embedded PNG and JPEG files without renaming them
 - [ ] Confirm that output opens in Microsoft Office and LibreOffice
 
 ## Milestone 4: PDF
