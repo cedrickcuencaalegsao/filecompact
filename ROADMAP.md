@@ -14,11 +14,11 @@ Version 0.1 covers both images and documents. Work through the milestones in ord
 
 ## Milestone 2: Images
 
-- [ ] PNG: lossless optimization
-- [ ] PNG: lossy color reduction (choose a library with a compatible license)
-- [ ] JPEG: lossless optimization (may need low-level `mozjpeg-sys` bindings)
-- [ ] JPEG: lossy quality setting, preserving orientation and color profile
-- [ ] WebP: lossless and lossy
+- [x] PNG: lossless optimization
+- [x] PNG: lossy color reduction (choose a library with a compatible license)
+- [x] JPEG: lossless optimization (may need low-level `mozjpeg-sys` bindings)
+- [x] JPEG: lossy quality setting, preserving orientation and color profile
+- [x] WebP: lossless and lossy
 
 ## Milestone 3: Office documents
 

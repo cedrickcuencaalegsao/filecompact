@@ -105,9 +105,20 @@ pub fn compress(input: &[u8], options: &Options) -> Result<Output, Error> {
     let detector = MagicByteDetector;
     #[cfg(feature = "png")]
     let png = infrastructure::image::png::PngCompressor;
-    let compressors: [&dyn Compressor; cfg!(feature = "png") as usize] = [
+    #[cfg(feature = "jpeg")]
+    let jpeg = infrastructure::image::jpeg::JpegCompressor;
+    #[cfg(feature = "webp")]
+    let webp = infrastructure::image::webp::WebpCompressor;
+    let compressors: [&dyn Compressor;
+        cfg!(feature = "png") as usize
+            + cfg!(feature = "jpeg") as usize
+            + cfg!(feature = "webp") as usize] = [
         #[cfg(feature = "png")]
         &png,
+        #[cfg(feature = "jpeg")]
+        &jpeg,
+        #[cfg(feature = "webp")]
+        &webp,
     ];
 
     let result = CompressFile::new(&detector, &compressors).execute(input, &policy)?;

@@ -561,3 +561,269 @@ fn readme_style_usage_compiles() {
         compress(b"nope", &Options::default()).unwrap_err().into();
     assert_eq!(err.to_string(), "unsupported file format");
 }
+
+// ---------------------------------------------------------------------------
+// Milestone 2: images
+// ---------------------------------------------------------------------------
+
+#[cfg(any(feature = "png", feature = "jpeg", feature = "webp"))]
+fn lossy(quality: u8) -> Options {
+    Options {
+        mode: Mode::Lossy { quality },
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "jpeg")]
+/// Walks JPEG marker segments before the first scan.
+#[cfg(feature = "jpeg")]
+fn jpeg_segments(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut pos = 2;
+    while pos + 1 < bytes.len() {
+        assert_eq!(bytes[pos], 0xFF);
+        while bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if matches!(marker, 0x01 | 0xD0..=0xD8) {
+            continue;
+        }
+        if matches!(marker, 0xD9 | 0xDA) {
+            break;
+        }
+        let len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+        out.push((marker, bytes[pos + 2..pos + len].to_vec()));
+        pos += len;
+    }
+    out
+}
+
+#[cfg(feature = "jpeg")]
+fn jpeg_exif(bytes: &[u8]) -> Option<Vec<u8>> {
+    jpeg_segments(bytes)
+        .into_iter()
+        .find(|(m, d)| *m == 0xE1 && d.starts_with(b"Exif\0\0"))
+        .map(|(_, d)| d)
+}
+
+#[cfg(feature = "jpeg")]
+fn jpeg_icc(bytes: &[u8]) -> Option<Vec<u8>> {
+    jpeg_segments(bytes)
+        .into_iter()
+        .find(|(m, d)| *m == 0xE2 && d.starts_with(b"ICC_PROFILE\0"))
+        .map(|(_, d)| d)
+}
+
+/// EXIF orientation from a TIFF-formatted EXIF payload (after `Exif\0\0`).
+#[cfg(feature = "jpeg")]
+fn exif_orientation(exif: &[u8]) -> Option<u16> {
+    let tiff = &exif[6..];
+    let le = &tiff[..2] == b"II";
+    let u16_at = |at: usize| {
+        let b = [tiff[at], tiff[at + 1]];
+        if le {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        }
+    };
+    let u32_at = |at: usize| {
+        let b = [tiff[at], tiff[at + 1], tiff[at + 2], tiff[at + 3]];
+        if le {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        }
+    };
+    let ifd = u32_at(4) as usize;
+    let count = usize::from(u16_at(ifd));
+    (0..count).find_map(|i| {
+        let entry = ifd + 2 + i * 12;
+        (u16_at(entry) == 0x0112).then(|| u16_at(entry + 8))
+    })
+}
+
+#[cfg(feature = "png")]
+fn png_color_type(bytes: &[u8]) -> u8 {
+    bytes[25]
+}
+
+#[cfg(feature = "png")]
+#[test]
+fn png_lossy_reduces_colors_and_beats_lossless() {
+    for input in [
+        include_bytes!("fixtures/photo.png").as_slice(),
+        include_bytes!("fixtures/alpha.png").as_slice(),
+    ] {
+        let lossless = compress(input, &Options::default()).unwrap();
+        let lossy_out = compress(input, &lossy(60)).unwrap();
+        assert_eq!(lossy_out.format, Format::Png);
+        assert!(lossy_out.data.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(lossy_out.data.len() <= input.len());
+        assert!(
+            lossy_out.data.len() <= lossless.data.len(),
+            "lossy {} > lossless {}",
+            lossy_out.data.len(),
+            lossless.data.len()
+        );
+        assert!(
+            lossy_out.data.len() < lossless.data.len(),
+            "colorful PNG should shrink more with lossy color reduction"
+        );
+        // Output is a paletted (indexed) PNG.
+        assert_eq!(png_color_type(&lossy_out.data), 3);
+
+        // Lower quality gives a smaller or equal file.
+        let low = compress(input, &lossy(10)).unwrap();
+        let high = compress(input, &lossy(95)).unwrap();
+        assert!(low.data.len() <= high.data.len());
+        assert!(high.data.len() <= input.len());
+    }
+}
+
+#[cfg(feature = "png")]
+#[test]
+fn png_lossy_output_is_decodable_and_never_larger() {
+    let input = png(32, 32);
+    let out = compress(&input, &lossy(50)).unwrap();
+    assert!(out.data.len() <= input.len());
+    assert!(out.data.starts_with(b"\x89PNG\r\n\x1a\n"));
+    // Compressing the result again stays valid and never grows.
+    let again = compress(&out.data, &lossy(50)).unwrap();
+    assert!(again.data.len() <= out.data.len());
+}
+
+#[cfg(feature = "jpeg")]
+#[test]
+fn jpeg_lossless_shrinks_and_keeps_exif_and_icc() {
+    let input = include_bytes!("fixtures/meta.jpg").as_slice();
+    assert_eq!(exif_orientation(&jpeg_exif(input).unwrap()), Some(6));
+    let out = compress(input, &Options::default()).unwrap();
+    assert_eq!(out.format, Format::Jpeg);
+    assert!(out.data.starts_with(&[0xFF, 0xD8, 0xFF]));
+    assert!(
+        out.changed,
+        "baseline JPEG with default Huffman tables should shrink"
+    );
+    assert!(out.data.len() < input.len());
+    assert_eq!(
+        jpeg_exif(&out.data),
+        jpeg_exif(input),
+        "EXIF must be preserved"
+    );
+    assert_eq!(exif_orientation(&jpeg_exif(&out.data).unwrap()), Some(6));
+    assert_eq!(
+        jpeg_icc(&out.data),
+        jpeg_icc(input),
+        "ICC profile must be preserved"
+    );
+
+    let again = compress(&out.data, &Options::default()).unwrap();
+    assert!(again.data.len() <= out.data.len());
+}
+
+#[cfg(feature = "jpeg")]
+#[test]
+fn jpeg_lossy_quality_shrinks_and_keeps_exif_and_icc() {
+    let input = include_bytes!("fixtures/meta.jpg").as_slice();
+    let lossless = compress(input, &Options::default()).unwrap();
+    let mut previous = input.len();
+    for quality in [90, 60, 30, 5] {
+        let out = compress(input, &lossy(quality)).unwrap();
+        assert_eq!(out.format, Format::Jpeg);
+        assert!(out.data.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert!(out.data.ends_with(&[0xFF, 0xD9]));
+        assert!(out.data.len() <= input.len());
+        assert!(out.data.len() <= lossless.data.len());
+        assert!(
+            out.data.len() <= previous,
+            "quality {quality}: {} > previous {previous}",
+            out.data.len()
+        );
+        previous = out.data.len();
+        assert_eq!(
+            jpeg_exif(&out.data),
+            jpeg_exif(input),
+            "EXIF must be preserved"
+        );
+        assert_eq!(exif_orientation(&jpeg_exif(&out.data).unwrap()), Some(6));
+        assert_eq!(
+            jpeg_icc(&out.data),
+            jpeg_icc(input),
+            "ICC profile must be preserved"
+        );
+    }
+    let low = compress(input, &lossy(5)).unwrap();
+    assert!(low.data.len() < lossless.data.len());
+}
+
+#[cfg(feature = "jpeg")]
+#[test]
+fn jpeg_without_metadata_stays_valid() {
+    let input = include_bytes!("fixtures/photo.jpg").as_slice();
+    for options in [Options::default(), lossy(50)] {
+        let out = compress(input, &options).unwrap();
+        assert!(out.data.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert!(out.data.len() <= input.len());
+        // Whatever metadata the input carries is carried over unchanged.
+        assert_eq!(jpeg_exif(&out.data), jpeg_exif(input));
+        assert_eq!(jpeg_icc(&out.data), jpeg_icc(input));
+    }
+}
+
+#[cfg(feature = "webp")]
+#[test]
+fn webp_lossless_and_lossy() {
+    for input in [
+        include_bytes!("fixtures/lossy.webp").as_slice(),
+        include_bytes!("fixtures/lossless.webp").as_slice(),
+    ] {
+        let lossless = compress(input, &Options::default()).unwrap();
+        assert_eq!(lossless.format, Format::Webp);
+        assert_eq!(&lossless.data[..4], b"RIFF");
+        assert_eq!(&lossless.data[8..12], b"WEBP");
+        assert!(lossless.data.len() <= input.len());
+
+        let high = compress(input, &lossy(80)).unwrap();
+        let low = compress(input, &lossy(10)).unwrap();
+        for out in [&high, &low] {
+            assert_eq!(out.format, Format::Webp);
+            assert_eq!(&out.data[..4], b"RIFF");
+            assert_eq!(&out.data[8..12], b"WEBP");
+            assert!(out.data.len() <= input.len());
+        }
+        assert!(low.data.len() <= high.data.len());
+    }
+
+    // A large lossless WebP shrinks substantially in lossy mode.
+    let input = include_bytes!("fixtures/lossless.webp").as_slice();
+    let low = compress(input, &lossy(40)).unwrap();
+    assert!(low.changed);
+    assert!(low.data.len() < input.len() / 2);
+
+    // Lossy re-encoding at a lower quality shrinks a lossy WebP.
+    let input = include_bytes!("fixtures/lossy.webp").as_slice();
+    let low = compress(input, &lossy(20)).unwrap();
+    assert!(low.changed);
+    assert!(low.data.len() < input.len());
+}
+
+#[cfg(not(feature = "jpeg"))]
+#[test]
+fn jpeg_reports_disabled_feature() {
+    assert_eq!(
+        compress(include_bytes!("fixtures/photo.jpg"), &Options::default()).unwrap_err(),
+        Error::FormatDisabled(Format::Jpeg)
+    );
+}
+
+#[cfg(not(feature = "webp"))]
+#[test]
+fn webp_reports_disabled_feature() {
+    assert_eq!(
+        compress(include_bytes!("fixtures/lossy.webp"), &Options::default()).unwrap_err(),
+        Error::FormatDisabled(Format::Webp)
+    );
+}
