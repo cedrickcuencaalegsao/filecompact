@@ -149,3 +149,85 @@ fn segments(bytes: &[u8]) -> Vec<Segment<'_>> {
     }
     out
 }
+
+/// A JPEG decoded to 8-bit samples, for resampling inside document adapters.
+#[cfg(feature = "pdf")]
+pub(crate) struct DecodedJpeg {
+    pub width: u32,
+    pub height: u32,
+    /// 1 (gray), 3 (RGB) or 4 (CMYK, stored values).
+    pub channels: u8,
+    pub pixels: Vec<u8>,
+}
+
+/// Decodes a grayscale, RGB or CMYK JPEG. Returns `None` when `smallpeg`
+/// cannot decode it. `max_pixels` bounds the decoded frame.
+#[cfg(feature = "pdf")]
+pub(crate) fn decode_samples(bytes: &[u8], max_pixels: u64) -> Option<DecodedJpeg> {
+    let info = smallpeg::jpeg_info(bytes)?;
+    let limits = smallpeg::Limits::default().max_pixels(max_pixels);
+    if info.components == 4 {
+        let image = smallpeg::decode_cmyk_with(bytes, &limits)?;
+        return Some(DecodedJpeg {
+            width: image.width,
+            height: image.height,
+            channels: 4,
+            pixels: image.pixels,
+        });
+    }
+    let image = smallpeg::decode_jpeg_with(bytes, &limits)?;
+    if !matches!(image.channels, 1 | 3) {
+        return None;
+    }
+    Some(DecodedJpeg {
+        width: image.width,
+        height: image.height,
+        channels: image.channels,
+        pixels: image.pixels,
+    })
+}
+
+/// Number of components in the JPEG frame, if it can be read.
+#[cfg(feature = "pdf")]
+pub(crate) fn component_count(bytes: &[u8]) -> Option<u8> {
+    smallpeg::jpeg_info(bytes).map(|info| info.components)
+}
+
+/// Whether the JPEG carries an EXIF orientation other than 1. PDF readers
+/// ignore it, so resampling such an image could turn it.
+#[cfg(feature = "pdf")]
+pub(crate) fn has_exif_orientation(bytes: &[u8]) -> bool {
+    smallpeg::jpeg_info(bytes).is_some_and(|info| info.orientation != 1)
+}
+
+/// Encodes 8-bit gray, RGB or CMYK samples as a baseline JPEG at `quality`,
+/// keeping the ICC profile of `original` when it has one.
+#[cfg(feature = "pdf")]
+pub(crate) fn encode_samples(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    channels: u8,
+    quality: u8,
+    original: &[u8],
+) -> Option<Vec<u8>> {
+    let expected = width as usize * height as usize * usize::from(channels);
+    if pixels.len() != expected || width == 0 || height == 0 {
+        return None;
+    }
+    let mut encoder = smallpeg::Encoder::new(quality.clamp(1, 100));
+    if let Some(icc) = smallpeg::jpeg_icc_profile(original) {
+        encoder = encoder.icc_profile(&icc);
+    }
+    match channels {
+        1 => Some(encoder.encode_gray(pixels, width, height)),
+        3 => Some(encoder.encode_rgb(pixels, width, height)),
+        4 => {
+            let adobe = smallpeg::decode_cmyk(original)
+                .map(|image| image.adobe)
+                .unwrap_or(None);
+            Some(encoder.encode_cmyk(pixels, width, height, adobe))
+        }
+        _ => None,
+    }
+}

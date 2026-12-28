@@ -28,10 +28,10 @@ Version 0.1 covers both images and documents. Work through the milestones in ord
 
 ## Milestone 4: PDF
 
-- [ ] Recompress streams and remove unused objects
-- [ ] Reject signed and encrypted files
-- [ ] Downsample supported embedded images in lossy mode
-- [ ] Skip unsupported color spaces, masks and encodings
+- [x] Recompress streams and remove unused objects
+- [x] Reject signed and encrypted files
+- [x] Downsample supported embedded images in lossy mode
+- [x] Skip unsupported color spaces, masks and encodings
 
 ## Milestone 5: Release 0.1.0
 

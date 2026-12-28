@@ -1154,3 +1154,240 @@ fn office_reports_disabled_feature() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// PDF (Milestone 4)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "pdf")]
+fn pdf_fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!("tests/fixtures/{name}")).unwrap()
+}
+
+#[cfg(feature = "pdf")]
+fn lossy_pdf(quality: u8) -> Options {
+    Options {
+        mode: Mode::Lossy { quality },
+        ..Default::default()
+    }
+}
+
+/// Image XObjects of the first page as (width, height, has soft mask).
+#[cfg(feature = "pdf")]
+fn pdf_images(bytes: &[u8]) -> Vec<(i64, i64, bool)> {
+    let doc = lopdf::Document::load_mem(bytes).unwrap();
+    let mut out = Vec::new();
+    for object in doc.objects.values() {
+        if let lopdf::Object::Stream(stream) = object
+            && matches!(stream.dict.get(b"Subtype"), Ok(lopdf::Object::Name(n)) if n == b"Image")
+            && !matches!(stream.dict.get(b"ColorSpace"), Ok(lopdf::Object::Name(n)) if n == b"DeviceGray")
+        {
+            out.push((
+                stream.dict.get(b"Width").unwrap().as_i64().unwrap(),
+                stream.dict.get(b"Height").unwrap().as_i64().unwrap(),
+                stream.dict.has(b"SMask"),
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(feature = "pdf")]
+fn pdf_object_count(bytes: &[u8]) -> usize {
+    lopdf::Document::load_mem(bytes).unwrap().objects.len()
+}
+
+#[cfg(feature = "pdf")]
+fn pdf_text(bytes: &[u8]) -> String {
+    let doc = lopdf::Document::load_mem(bytes).unwrap();
+    let pages: Vec<u32> = doc.get_pages().keys().copied().collect();
+    doc.extract_text(&pages).unwrap()
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn pdf_lossless_recompresses_streams_and_keeps_content() {
+    let input = pdf_fixture("plain.pdf");
+    let out = compress(&input, &Options::default()).unwrap();
+    assert_eq!(out.format, Format::Pdf);
+    assert!(out.changed, "uncompressed content stream should shrink");
+    assert!(out.data.len() < input.len());
+    assert!(out.data.starts_with(b"%PDF-"));
+    assert_eq!(pdf_text(&out.data), pdf_text(&input));
+    assert!(pdf_text(&out.data).contains("Line 0 of repeated text"));
+
+    // Compressing again never grows the file.
+    let again = compress(&out.data, &Options::default()).unwrap();
+    assert!(again.data.len() <= out.data.len());
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn pdf_removes_unused_objects() {
+    let input = pdf_fixture("unused.pdf");
+    let plain = pdf_fixture("plain.pdf");
+    let out = compress(&input, &Options::default()).unwrap();
+    assert!(out.changed);
+    assert!(pdf_object_count(&out.data) < pdf_object_count(&input));
+    // The unused objects held most of the file.
+    assert!(out.data.len() < input.len() / 4);
+    assert!(out.data.len() <= plain.len());
+    assert!(!out.data.windows(4).any(|w| w == b"Junk"));
+    assert_eq!(pdf_text(&out.data), pdf_text(&input));
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn pdf_rejects_signed_and_encrypted_files() {
+    for name in ["signed.pdf", "signed_objstm.pdf", "encrypted.pdf"] {
+        let input = pdf_fixture(name);
+        for options in [Options::default(), lossy_pdf(50)] {
+            assert_eq!(
+                compress(&input, &options).unwrap_err(),
+                Error::SignedOrEncryptedDocument,
+                "{name}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn pdf_lossless_keeps_image_dimensions() {
+    for name in [
+        "jpeg_image.pdf",
+        "raw_image.pdf",
+        "masked_image.pdf",
+        "indexed_image.pdf",
+    ] {
+        let input = pdf_fixture(name);
+        let out = compress(&input, &Options::default()).unwrap();
+        assert_eq!(out.format, Format::Pdf);
+        assert!(out.data.len() <= input.len());
+        assert_eq!(pdf_images(&out.data), pdf_images(&input), "{name}");
+        assert_eq!(pdf_text(&out.data), pdf_text(&input), "{name}");
+    }
+    // The uncompressed raw image stream gets FlateDecode.
+    let raw = pdf_fixture("raw_image.pdf");
+    let out = compress(&raw, &Options::default()).unwrap();
+    assert!(out.changed);
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn pdf_lossy_downsamples_supported_images() {
+    for (name, original) in [
+        ("jpeg_image.pdf", (800, 600)),
+        ("raw_image.pdf", (400, 300)),
+    ] {
+        let input = pdf_fixture(name);
+        let lossless = compress(&input, &Options::default()).unwrap();
+        let lossy = compress(&input, &lossy_pdf(40)).unwrap();
+        assert_eq!(lossy.format, Format::Pdf);
+        assert!(lossy.data.starts_with(b"%PDF-"));
+        assert!(lossy.data.len() < lossless.data.len(), "{name}");
+        let images = pdf_images(&lossy.data);
+        assert_eq!(images.len(), 1, "{name}");
+        let (w, h, _) = images[0];
+        assert!(w < original.0 && h < original.1, "{name}: {w}x{h}");
+        // Aspect ratio is kept.
+        assert_eq!(w * original.1, h * original.0, "{name}: {w}x{h}");
+        assert_eq!(pdf_text(&lossy.data), pdf_text(&input), "{name}");
+    }
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn pdf_lossy_skips_masked_and_indexed_images() {
+    for name in ["masked_image.pdf", "indexed_image.pdf"] {
+        let input = pdf_fixture(name);
+        let lossless = compress(&input, &Options::default()).unwrap();
+        let lossy = compress(&input, &lossy_pdf(20)).unwrap();
+        assert_eq!(pdf_images(&lossy.data), pdf_images(&input), "{name}");
+        assert_eq!(lossy.data, lossless.data, "{name}");
+    }
+    let masked = compress(&pdf_fixture("masked_image.pdf"), &lossy_pdf(20)).unwrap();
+    assert!(pdf_images(&masked.data)[0].2, "soft mask kept");
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn pdf_output_is_never_larger_and_stays_pdf() {
+    for name in [
+        "plain.pdf",
+        "unused.pdf",
+        "jpeg_image.pdf",
+        "raw_image.pdf",
+        "masked_image.pdf",
+        "indexed_image.pdf",
+    ] {
+        let input = pdf_fixture(name);
+        for options in [Options::default(), lossy_pdf(10), lossy_pdf(95)] {
+            let out = compress(&input, &options).unwrap();
+            assert_eq!(out.format, Format::Pdf);
+            assert!(out.data.len() <= input.len(), "{name}");
+            assert!(out.data.starts_with(b"%PDF-"), "{name}");
+            lopdf::Document::load_mem(&out.data).unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn pdf_malformed_files_do_not_panic() {
+    let good = pdf_fixture("jpeg_image.pdf");
+    let mut cases: Vec<Vec<u8>> = vec![
+        b"%PDF-1.7\n".to_vec(),
+        b"%PDF-1.4\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n".to_vec(),
+        b"%PDF-".to_vec(),
+    ];
+    for cut in [10, 100, good.len() / 2, good.len() - 20] {
+        cases.push(good[..cut].to_vec());
+    }
+    let mut corrupt = good.clone();
+    for i in (0..corrupt.len()).step_by(97) {
+        corrupt[i] ^= 0xFF;
+    }
+    cases.push(corrupt);
+    for case in cases {
+        for options in [Options::default(), lossy_pdf(50)] {
+            if let Ok(out) = compress(&case, &options) {
+                assert!(out.data.len() <= case.len());
+                assert_eq!(out.format, Format::Pdf);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn pdf_enforces_decompressed_size_and_dimension_limits() {
+    let input = pdf_fixture("raw_image.pdf");
+    let options = Options {
+        max_decompressed_bytes: 10_000,
+        ..Default::default()
+    };
+    assert!(matches!(
+        compress(&input, &options).unwrap_err(),
+        Error::DecompressedSizeTooLarge { .. }
+    ));
+
+    let options = Options {
+        max_width: 100,
+        ..Default::default()
+    };
+    assert!(matches!(
+        compress(&input, &options).unwrap_err(),
+        Error::ImageDimensionsTooLarge { .. }
+    ));
+}
+
+#[cfg(not(feature = "pdf"))]
+#[test]
+fn pdf_reports_disabled_feature() {
+    let input = std::fs::read("tests/fixtures/plain.pdf").unwrap();
+    assert_eq!(
+        compress(&input, &Options::default()).unwrap_err(),
+        Error::FormatDisabled(Format::Pdf)
+    );
+}
