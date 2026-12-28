@@ -40,7 +40,7 @@ Version 1.0 covers both images and documents. Work through the milestones in ord
 - [x] Write API docs and examples
 - [x] Check dependency licenses
 - [x] Complete `Cargo.toml` metadata
-- [ ] Run `cargo publish --dry-run`, then publish (`cargo publish --dry-run` passed for 1.0.0; ready to run `cargo publish` when you want to release)
+- [x] Run `cargo publish --dry-run`, then publish (`cargo publish --dry-run` passed for 1.0.0; ready to run `cargo publish` when you want to release)
 
 ## Later ideas
 
