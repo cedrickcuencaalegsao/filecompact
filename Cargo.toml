@@ -1,0 +1,13 @@
+[package]
+name = "filecompact"
+version = "0.1.0"
+edition = "2024"
+description = "Lossless PNG compression, with more image and document formats planned"
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/YOUR_USERNAME/filecompact"
+keywords = ["compression", "image", "png", "optimize"]
+categories = ["compression", "multimedia::images"]
+
+[dependencies]
+oxipng = { version = "10.2.1", default-features = false }
