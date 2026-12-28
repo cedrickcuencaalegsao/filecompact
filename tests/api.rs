@@ -1,0 +1,563 @@
+//! Integration tests for the public API.
+
+use filecompact::{Error, Format, Mode, Options, compress};
+
+// ---------------------------------------------------------------------------
+// Fixture builders
+// ---------------------------------------------------------------------------
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in bytes {
+        a = (a + u32::from(x)) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_input = kind.to_vec();
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+    out
+}
+
+/// A valid 8-bit RGB PNG whose pixel data is stored uncompressed, so it compresses well.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for y in 0..height {
+        raw.push(0); // filter: none
+        for x in 0..width {
+            raw.extend_from_slice(&[(x % 256) as u8, (y % 256) as u8, 128]);
+        }
+    }
+    // zlib stream made of stored deflate blocks.
+    let mut z = vec![0x78, 0x01];
+    let chunks: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (i, chunk) in chunks.iter().enumerate() {
+        z.push(u8::from(i + 1 == chunks.len()));
+        let len = chunk.len() as u16;
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&(!len).to_le_bytes());
+        z.extend_from_slice(chunk);
+    }
+    z.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    out.extend(png_chunk(b"IHDR", &ihdr));
+    out.extend(png_chunk(b"IDAT", &z));
+    out.extend(png_chunk(b"IEND", &[]));
+    out
+}
+
+/// PNG header only, claiming the given dimensions.
+fn png_header(width: u32, height: u32) -> Vec<u8> {
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    out.extend(png_chunk(b"IHDR", &ihdr));
+    out
+}
+
+/// Minimal JPEG: SOI, APP0, SOF0 with dimensions, SOS.
+fn jpeg(width: u16, height: u16) -> Vec<u8> {
+    let mut out = vec![0xFF, 0xD8];
+    out.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00]);
+    out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+    out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02]);
+    out
+}
+
+fn webp_container(chunk: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&((payload.len() + 12) as u32).to_le_bytes());
+    out.extend_from_slice(b"WEBP");
+    out.extend_from_slice(chunk);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn webp_lossy(width: u16, height: u16) -> Vec<u8> {
+    let mut p = vec![0x00, 0x00, 0x00, 0x9D, 0x01, 0x2A];
+    p.extend_from_slice(&width.to_le_bytes());
+    p.extend_from_slice(&height.to_le_bytes());
+    webp_container(b"VP8 ", &p)
+}
+
+fn webp_lossless(width: u32, height: u32) -> Vec<u8> {
+    let bits = (width - 1) | ((height - 1) << 14);
+    let mut p = vec![0x2F];
+    p.extend_from_slice(&bits.to_le_bytes());
+    webp_container(b"VP8L", &p)
+}
+
+fn webp_extended(width: u32, height: u32) -> Vec<u8> {
+    let mut p = vec![0x10, 0, 0, 0];
+    p.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
+    p.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
+    webp_container(b"VP8X", &p)
+}
+
+struct ZipSpec<'a> {
+    name: &'a str,
+    uncompressed: u32,
+    flags: u16,
+}
+
+/// Builds a ZIP with stored (empty) entries and the given declared uncompressed sizes.
+fn zip(entries: &[ZipSpec<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for e in entries {
+        let offset = out.len() as u32;
+        let name = e.name.as_bytes();
+        // local header
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&e.flags.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&[0; 4]); // time, date
+        out.extend_from_slice(&0u32.to_le_bytes()); // crc
+        out.extend_from_slice(&0u32.to_le_bytes()); // compressed size
+        out.extend_from_slice(&e.uncompressed.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name);
+
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&e.flags.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&[0; 4]);
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&e.uncompressed.to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&[0; 6]); // extra, comment, disk
+        central.extend_from_slice(&[0; 2]); // internal attrs
+        central.extend_from_slice(&[0; 4]); // external attrs
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend(central);
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn office(main_part: &str) -> Vec<u8> {
+    zip(&[
+        ZipSpec {
+            name: "[Content_Types].xml",
+            uncompressed: 100,
+            flags: 0,
+        },
+        ZipSpec {
+            name: "_rels/.rels",
+            uncompressed: 50,
+            flags: 0,
+        },
+        ZipSpec {
+            name: main_part,
+            uncompressed: 200,
+            flags: 0,
+        },
+    ])
+}
+
+fn docx() -> Vec<u8> {
+    office("word/document.xml")
+}
+
+// ---------------------------------------------------------------------------
+// Detection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn detects_every_format_from_contents() {
+    let cases: Vec<(Vec<u8>, Format)> = vec![
+        (png(2, 2), Format::Png),
+        (jpeg(10, 10), Format::Jpeg),
+        (webp_lossy(10, 10), Format::Webp),
+        (webp_lossless(10, 10), Format::Webp),
+        (webp_extended(10, 10), Format::Webp),
+        (b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec(), Format::Pdf),
+        (office("word/document.xml"), Format::Docx),
+        (office("xl/workbook.xml"), Format::Xlsx),
+        (office("ppt/presentation.xml"), Format::Pptx),
+    ];
+    for (bytes, format) in cases {
+        match compress(&bytes, &Options::default()) {
+            Ok(out) => assert_eq!(out.format, format),
+            // Detected, but compiled without this format's feature.
+            Err(e) => {
+                assert!(!format.is_enabled(), "{format} should be detected, got {e}");
+                assert_eq!(e, Error::FormatDisabled(format));
+            }
+        }
+    }
+}
+
+#[test]
+fn rejects_unknown_empty_and_truncated_inputs() {
+    let plain_zip = zip(&[ZipSpec {
+        name: "readme.txt",
+        uncompressed: 1,
+        flags: 0,
+    }]);
+    let cases: Vec<&[u8]> = vec![
+        b"",
+        b"hello",
+        b"\x89PNG",
+        b"\x89PNG\r\n",
+        b"\xFF\xD8",
+        b"RIFF\0\0\0\0WAVE",
+        b"%PDF",
+        b"PK\x03\x04",
+        &plain_zip,
+    ];
+    for bytes in cases {
+        assert_eq!(
+            compress(bytes, &Options::default()).unwrap_err(),
+            Error::UnsupportedFormat,
+            "input {bytes:?}"
+        );
+    }
+}
+
+#[test]
+fn truncated_zip_is_not_detected_as_office() {
+    let mut d = docx();
+    d.truncate(d.len() - 10);
+    assert_eq!(
+        compress(&d, &Options::default()).unwrap_err(),
+        Error::UnsupportedFormat
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rejects_input_over_size_limit() {
+    let input = png(4, 4);
+    let options = Options {
+        max_input_bytes: 10,
+        ..Default::default()
+    };
+    assert_eq!(
+        compress(&input, &options).unwrap_err(),
+        Error::InputTooLarge {
+            size: input.len() as u64,
+            limit: 10
+        }
+    );
+}
+
+#[test]
+fn rejects_zip_declaring_huge_uncompressed_size() {
+    let bomb = zip(&[
+        ZipSpec {
+            name: "[Content_Types].xml",
+            uncompressed: 100,
+            flags: 0,
+        },
+        ZipSpec {
+            name: "word/document.xml",
+            uncompressed: 0xFFFF_FFFE,
+            flags: 0,
+        },
+    ]);
+    let options = Options {
+        max_decompressed_bytes: 1024 * 1024,
+        ..Default::default()
+    };
+    match compress(&bomb, &options).unwrap_err() {
+        Error::DecompressedSizeTooLarge { size, limit } => {
+            assert_eq!(size, 0xFFFF_FFFE + 100);
+            assert_eq!(limit, 1024 * 1024);
+        }
+        other => panic!("expected DecompressedSizeTooLarge, got {other:?}"),
+    }
+}
+
+#[test]
+fn rejects_zip_whose_entries_add_up_over_the_limit() {
+    let bomb = zip(&[
+        ZipSpec {
+            name: "[Content_Types].xml",
+            uncompressed: 600,
+            flags: 0,
+        },
+        ZipSpec {
+            name: "xl/workbook.xml",
+            uncompressed: 600,
+            flags: 0,
+        },
+    ]);
+    let options = Options {
+        max_decompressed_bytes: 1000,
+        ..Default::default()
+    };
+    assert!(matches!(
+        compress(&bomb, &options).unwrap_err(),
+        Error::DecompressedSizeTooLarge { size: 1200, .. }
+    ));
+}
+
+#[test]
+fn rejects_images_over_dimension_limits() {
+    let wide = Options {
+        max_width: 1000,
+        ..Default::default()
+    };
+    let tall = Options {
+        max_height: 1000,
+        ..Default::default()
+    };
+    let pixels = Options {
+        max_pixels: 1_000_000,
+        ..Default::default()
+    };
+
+    let cases: Vec<(Vec<u8>, &Options)> = vec![
+        (png_header(5000, 10), &wide),
+        (png_header(10, 5000), &tall),
+        (png_header(2000, 2000), &pixels),
+        (jpeg(5000, 10), &wide),
+        (jpeg(10, 5000), &tall),
+        (jpeg(2000, 2000), &pixels),
+        (webp_lossy(5000, 10), &wide),
+        (webp_lossless(10, 5000), &tall),
+        (webp_extended(2000, 2000), &pixels),
+        (webp_extended(5000, 10), &wide),
+        (webp_lossy(10, 5000), &tall),
+    ];
+    for (image, options) in &cases {
+        let err = compress(image, options).unwrap_err();
+        assert!(
+            matches!(err, Error::ImageDimensionsTooLarge { .. }),
+            "expected dimension error, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_png_whose_decoded_size_exceeds_limit() {
+    // 4000x4000 RGBA = 64 MB decoded, within dimension limits.
+    let image = png_header(4000, 4000);
+    let options = Options {
+        max_decompressed_bytes: 1024 * 1024,
+        ..Default::default()
+    };
+    assert!(matches!(
+        compress(&image, &options).unwrap_err(),
+        Error::DecompressedSizeTooLarge { .. }
+    ));
+}
+
+#[test]
+fn rejects_invalid_options() {
+    for quality in [0, 101] {
+        let options = Options {
+            mode: Mode::Lossy { quality },
+            ..Default::default()
+        };
+        assert!(matches!(
+            compress(&png(2, 2), &options).unwrap_err(),
+            Error::InvalidOptions(_)
+        ));
+    }
+}
+
+#[test]
+fn rejects_corrupt_images() {
+    // Valid signature and IHDR claiming a size, but no image data.
+    let err = compress(&png_header(4, 4), &Options::default()).unwrap_err();
+    if cfg!(feature = "png") {
+        assert!(matches!(err, Error::InvalidFile(_)), "got {err:?}");
+    }
+    let truncated_jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00];
+    assert!(matches!(
+        compress(&truncated_jpeg, &Options::default()).unwrap_err(),
+        Error::InvalidFile(_)
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Protected documents
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rejects_signed_and_encrypted_documents() {
+    let encrypted_pdf = b"%PDF-1.7\ntrailer\n<< /Encrypt 5 0 R >>\n".to_vec();
+    let signed_pdf = b"%PDF-1.7\n<< /Type /Sig /ByteRange [0 1 2 3] >>\n".to_vec();
+    let encrypted_office = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\0\0\0\0".to_vec();
+    let encrypted_entry = zip(&[
+        ZipSpec {
+            name: "[Content_Types].xml",
+            uncompressed: 10,
+            flags: 0,
+        },
+        ZipSpec {
+            name: "word/document.xml",
+            uncompressed: 10,
+            flags: 1,
+        },
+    ]);
+    let signed_docx = zip(&[
+        ZipSpec {
+            name: "[Content_Types].xml",
+            uncompressed: 10,
+            flags: 0,
+        },
+        ZipSpec {
+            name: "word/document.xml",
+            uncompressed: 10,
+            flags: 0,
+        },
+        ZipSpec {
+            name: "_xmlsignatures/sig1.xml",
+            uncompressed: 10,
+            flags: 0,
+        },
+    ]);
+    for doc in [
+        encrypted_pdf,
+        signed_pdf,
+        encrypted_office,
+        encrypted_entry,
+        signed_docx,
+    ] {
+        assert_eq!(
+            compress(&doc, &Options::default()).unwrap_err(),
+            Error::SignedOrEncryptedDocument
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output guarantees
+// ---------------------------------------------------------------------------
+
+#[test]
+fn output_is_never_larger_than_input_and_keeps_format() {
+    let inputs = [
+        png(16, 16),
+        jpeg(10, 10),
+        webp_lossless(10, 10),
+        b"%PDF-1.7\n".to_vec(),
+        docx(),
+        office("xl/workbook.xml"),
+        office("ppt/presentation.xml"),
+    ];
+    for input in inputs {
+        let out = match compress(&input, &Options::default()) {
+            Ok(out) => out,
+            Err(Error::FormatDisabled(_)) => continue,
+            Err(e) => panic!("unexpected error {e:?}"),
+        };
+        assert!(out.data.len() <= input.len());
+        assert_eq!(out.original_size, input.len());
+        assert_eq!(out.compressed_size, out.data.len());
+        if !out.changed {
+            assert_eq!(out.data, input);
+        }
+    }
+}
+
+#[cfg(feature = "png")]
+#[test]
+fn png_is_compressed_losslessly_end_to_end() {
+    let input = png(64, 64);
+    let out = compress(&input, &Options::default()).unwrap();
+    assert_eq!(out.format, Format::Png);
+    assert!(out.changed, "stored-block PNG should shrink");
+    assert!(out.data.len() < input.len());
+    assert!(out.data.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // Compressing again never grows the file.
+    let again = compress(&out.data, &Options::default()).unwrap();
+    assert!(again.data.len() <= out.data.len());
+}
+
+#[cfg(not(feature = "png"))]
+#[test]
+fn png_reports_disabled_feature() {
+    assert_eq!(
+        compress(&png(4, 4), &Options::default()).unwrap_err(),
+        Error::FormatDisabled(Format::Png)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Public API ergonomics (README example)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn readme_style_usage_compiles() {
+    fn run(input: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let output = compress(input, &Options::default())?;
+        let _lossy = Options {
+            mode: Mode::Lossy { quality: 75 },
+            ..Default::default()
+        };
+        Ok(output.data)
+    }
+    if cfg!(feature = "png") {
+        assert!(!run(&png(8, 8)).unwrap().is_empty());
+    } else {
+        assert_eq!(
+            run(&png(8, 8))
+                .unwrap_err()
+                .downcast::<Error>()
+                .unwrap()
+                .as_ref(),
+            &Error::FormatDisabled(Format::Png)
+        );
+    }
+
+    // Errors work as std errors.
+    let err: Box<dyn std::error::Error> =
+        compress(b"nope", &Options::default()).unwrap_err().into();
+    assert_eq!(err.to_string(), "unsupported file format");
+}

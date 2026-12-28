@@ -1,6 +1,6 @@
 [package]
 name = "filecompact"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Lossless PNG compression, with more image and document formats planned"
 license = "Apache-2.0"
@@ -10,4 +10,12 @@ keywords = ["compression", "image", "png", "optimize"]
 categories = ["compression", "multimedia::images"]
 
 [dependencies]
-oxipng = { version = "10.2.1", default-features = false }
+oxipng = { version = "10.2.1", default-features = false, optional = true }
+
+[features]
+default = ["png", "jpeg", "webp", "pdf", "office"]
+png = ["dep:oxipng"]
+jpeg = []
+webp = []
+pdf = ["png", "jpeg"]
+office = ["png", "jpeg"]

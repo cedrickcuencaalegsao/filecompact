@@ -4,13 +4,13 @@ Version 0.1 covers both images and documents. Work through the milestones in ord
 
 ## Milestone 1: Foundation
 
-- [ ] Confirm that `filecompact` is free on crates.io
-- [ ] Add the Apache-2.0 `LICENSE` file
-- [ ] Define `compress()`, `Options`, `Mode`, `Output` and `Error`
-- [ ] Detect file types from their contents
-- [ ] Enforce input size, decompressed size and image dimension limits
-- [ ] Return the original data when the result is not smaller
-- [ ] Set up CI: tests, `clippy`, `rustfmt`
+- [ ] Confirm that `filecompact` is free on crates.io (checked Dec 28, 2026: not free. `filecompact` 0.1.0 was published to crates.io by cedrickcuencaalegsao from this repository, so the name is taken, by this project itself)
+- [x] Add the Apache-2.0 `LICENSE` file
+- [x] Define `compress()`, `Options`, `Mode`, `Output` and `Error`
+- [x] Detect file types from their contents
+- [x] Enforce input size, decompressed size and image dimension limits
+- [x] Return the original data when the result is not smaller
+- [x] Set up CI: tests, `clippy`, `rustfmt`
 
 ## Milestone 2: Images
 
