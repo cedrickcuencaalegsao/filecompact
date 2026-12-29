@@ -61,6 +61,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `cargo run --example shrink -- path/to/file.png [output.png]` — lossless compression for any supported format.
 - `cargo run --example lossy -- path/to/photo.jpg [quality] [output.jpg]` — opt-in lossy compression with custom size and dimension limits.
 
+## Command-line tool
+
+The `filecompact` binary compresses one file and writes the result to a new file:
+
+```sh
+cargo install --path .          # or: cargo build --release
+filecompact report.pdf          # writes report.min.pdf
+filecompact photo.jpg out.jpg   # writes to a chosen path
+filecompact photo.jpg --lossy --quality 60
+```
+
+```text
+Usage: filecompact [OPTIONS] <INPUT> [OUTPUT]
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-o, --output <PATH>` | Write the result to `PATH` (same as the second positional argument) |
+| `--in-place` | Overwrite the input file with the result |
+| `--force` | Replace an existing output file (never the input) |
+| `--lossy` | Use lossy compression (quality 75 unless `--quality` is set) |
+| `--quality <1-100>` | Lossy quality; implies `--lossy` |
+| `--max-input-bytes <BYTES>` | Largest accepted input (default 20971520) |
+| `--max-decompressed-bytes <BYTES>` | Largest accepted expanded size (default 536870912) |
+| `--max-width <PIXELS>` | Largest accepted image width (default 32768) |
+| `--max-height <PIXELS>` | Largest accepted image height (default 32768) |
+| `--max-pixels <PIXELS>` | Largest accepted image area (default 100000000) |
+| `-h, --help` | Print help |
+| `-V, --version` | Print the version |
+
+By default the result goes to a new file with `.min` inserted before the extension (`report.pdf` becomes `report.min.pdf`; a file without an extension gets `.min` added). The input is never overwritten unless `--in-place` is given, and an existing output file is never replaced unless `--force` is given. `--force` does not allow overwriting the input.
+
+After writing, the tool prints the original size, the new size, and whether the file changed, for example:
+
+```text
+report.pdf: 120000 -> 90000 bytes (changed: true) -> report.min.pdf
+```
+
+If the file cannot be made smaller, the original bytes are written and `changed: false` is printed.
+
+Exit codes: `0` on success, `1` if the file could not be read, compressed, or written, or writing was refused, and `2` for invalid command-line usage.
+
 ## Cargo features
 
 | Feature  | Enables                                      |
