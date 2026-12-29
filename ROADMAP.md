@@ -56,11 +56,11 @@ These were listed as later ideas. Each one is now a milestone, to be done in thi
 
 ## Milestone 7: Streaming API for large files
 
-- [ ] Add a streaming entry point that reads and writes without loading the whole file
-- [ ] Keep the same rules: same format, never larger than the input, lossless by default
-- [ ] Apply the size limits while streaming, including the decompressed-size limit
-- [ ] Document which formats can stream and which still need the full file
-- [ ] Add tests that compare streaming output with `compress()`
+- [x] Add a streaming entry point that reads and writes without loading the whole file
+- [x] Keep the same rules: same format, never larger than the input, lossless by default
+- [x] Apply the size limits while streaming, including the decompressed-size limit
+- [x] Document which formats can stream and which still need the full file
+- [x] Add tests that compare streaming output with `compress()`
 
 ## Milestone 8: Batch processing in parallel
 

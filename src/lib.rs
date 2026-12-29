@@ -228,3 +228,158 @@ pub fn compress(input: &[u8], options: &Options) -> Result<Output, Error> {
         changed: result.changed,
     })
 }
+
+/// Bytes written to the writer in one step.
+const WRITE_CHUNK: usize = 64 * 1024;
+
+/// The result of a successful [`compress_stream`] call.
+///
+/// Unlike [`Output`], it does not hold the bytes: they were written to the
+/// writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamOutput {
+    /// The format detected from the input bytes.
+    pub format: Format,
+    /// Size of the original input, in bytes.
+    pub original_size: usize,
+    /// Number of bytes written to the writer. Always `<= original_size`.
+    pub compressed_size: usize,
+    /// `true` if the written bytes are strictly smaller than the input;
+    /// `false` if the original bytes were written unchanged.
+    pub changed: bool,
+}
+
+/// An error from [`compress_stream`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum StreamError {
+    /// The input was rejected or could not be compressed, for the same
+    /// reasons as [`compress`].
+    Compression(Error),
+    /// Reading the input or writing the output failed.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Compression(err) => err.fmt(f),
+            Self::Io(err) => write!(f, "stream I/O failed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for StreamError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Compression(err) => Some(err),
+            Self::Io(err) => Some(err),
+        }
+    }
+}
+
+impl From<Error> for StreamError {
+    fn from(err: Error) -> Self {
+        Self::Compression(err)
+    }
+}
+
+impl From<std::io::Error> for StreamError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Compresses a file read from `reader` and writes the result to `writer`.
+///
+/// The caller works with [`std::io::Read`] and [`std::io::Write`] instead of
+/// byte slices, so the input can come from a file, a network socket, or any
+/// other stream, and the result can go straight to a file or socket.
+///
+/// The result follows the same rules as [`compress`]: it keeps the input's
+/// format, it is never larger than the input, and compression is lossless
+/// unless [`Options::mode`] is [`Mode::Lossy`]. For the same input and
+/// options, the bytes written are exactly the bytes [`compress`] returns.
+///
+/// # Buffering
+///
+/// This is **not** incremental compression. Every supported format (PNG,
+/// JPEG, WebP, PDF, DOCX, XLSX and PPTX) needs the whole file before it can
+/// be compressed: images are decoded as a whole, and ZIP and PDF containers
+/// are read through their directories at the end of the file. So the input is
+/// read in 64 KiB chunks and buffered in memory, compressed with the same
+/// pipeline as [`compress`], and the result is written in 64 KiB chunks.
+///
+/// | Format | Streaming behavior |
+/// | --- | --- |
+/// | PNG | Buffered: the whole file is needed |
+/// | JPEG | Buffered: the whole file is needed |
+/// | WebP | Buffered: the whole file is needed |
+/// | PDF | Buffered: the whole file is needed |
+/// | DOCX, XLSX, PPTX | Buffered: the whole file is needed |
+///
+/// Memory use is bounded by [`Options::max_input_bytes`]: the input is read
+/// in chunks, and reading stops as soon as the input passes the limit, even
+/// if the reader never ends. During compression the buffered input, the
+/// decoded data and the candidate output exist at the same time, as they do
+/// for [`compress`].
+///
+/// If compression fails, nothing is written to `writer`. If writing fails
+/// partway, `writer` may already hold part of the result.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::fs::File;
+/// use std::io::BufWriter;
+///
+/// use filecompact::{compress_stream, Options};
+///
+/// let input = File::open("report.pdf")?;
+/// let output = BufWriter::new(File::create("report.min.pdf")?);
+/// let result = compress_stream(input, output, &Options::default())?;
+/// println!("{} -> {} bytes", result.original_size, result.compressed_size);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns [`StreamError::Compression`] with the same [`Error`] that
+/// [`compress`] would return for the same bytes and options, including
+/// [`Error::InputTooLarge`] when the input passes
+/// [`Options::max_input_bytes`]. Because reading stops at the limit, the
+/// reported `size` is the number of bytes read when the limit was passed,
+/// which can be smaller than the full input size.
+///
+/// Returns [`StreamError::Io`] if reading `reader` or writing `writer` fails.
+pub fn compress_stream<R: std::io::Read, W: std::io::Write>(
+    reader: R,
+    mut writer: W,
+    options: &Options,
+) -> Result<StreamOutput, StreamError> {
+    use application::read_stream::{ReadLimitedError, read_limited};
+
+    let policy = domain::CompressionPolicy::from(options);
+    // Reject bad options before reading anything.
+    policy.validate()?;
+
+    let input = read_limited(reader, &policy).map_err(|err| match err {
+        ReadLimitedError::Io(err) => StreamError::Io(err),
+        ReadLimitedError::Rejected(err) => StreamError::Compression(err),
+    })?;
+
+    // Same pipeline, so the same format, limit and never-larger rules apply.
+    let output = compress(&input, options)?;
+
+    for chunk in output.data.chunks(WRITE_CHUNK) {
+        writer.write_all(chunk)?;
+    }
+    writer.flush()?;
+
+    Ok(StreamOutput {
+        format: output.format,
+        original_size: output.original_size,
+        compressed_size: output.compressed_size,
+        changed: output.changed,
+    })
+}

@@ -103,6 +103,42 @@ If the file cannot be made smaller, the original bytes are written and `changed:
 
 Exit codes: `0` on success, `1` if the file could not be read, compressed, or written, or writing was refused, and `2` for invalid command-line usage.
 
+## Streaming API
+
+`compress_stream` reads from any `std::io::Read` and writes to any `std::io::Write`, so the caller does not have to load the file into a `Vec` first:
+
+```rust,no_run
+use std::fs::File;
+use std::io::BufWriter;
+
+use filecompact::{StreamOutput, compress_stream, Options};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let input = File::open("report.pdf")?;
+    let output = BufWriter::new(File::create("report.min.pdf")?);
+    let result: StreamOutput = compress_stream(input, output, &Options::default())?;
+    println!(
+        "{}: {} -> {} bytes (changed: {})",
+        result.format, result.original_size, result.compressed_size, result.changed
+    );
+    Ok(())
+}
+```
+
+It follows the same rules as `compress()`: the output keeps the input's format, is never larger than the input, and is lossless unless `Mode::Lossy` is set. For the same bytes and options it writes exactly what `compress()` returns. `StreamOutput` reports the format and sizes; the bytes themselves go to the writer.
+
+**Buffering:** this is not incremental compression. Every supported format needs the whole file before it can be compressed, so the input is read in 64 KiB chunks and buffered, compressed with the same pipeline as `compress()`, and the result is written in 64 KiB chunks.
+
+| Format           | Streaming behavior                  |
+| ---------------- | ----------------------------------- |
+| PNG              | Buffered: the whole file is needed  |
+| JPEG             | Buffered: the whole file is needed  |
+| WebP             | Buffered: the whole file is needed  |
+| PDF              | Buffered: the whole file is needed  |
+| DOCX, XLSX, PPTX | Buffered: the whole file is needed  |
+
+Memory stays bounded by `max_input_bytes`: reading stops as soon as the input passes the limit, even if the reader never ends. The decompressed size and image dimension limits are enforced exactly as for `compress()`. Nothing is written if compression fails. Read and write failures are returned as `StreamError::Io`; every other failure is `StreamError::Compression` with the same `Error` that `compress()` would return.
+
 ## Cargo features
 
 | Feature  | Enables                                      |
