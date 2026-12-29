@@ -383,3 +383,50 @@ pub fn compress_stream<R: std::io::Read, W: std::io::Write>(
         changed: output.changed,
     })
 }
+
+/// Largest number of worker threads [`compress_batch`] will use, however
+/// large the requested worker count is.
+pub const MAX_BATCH_WORKERS: usize = application::batch::MAX_BATCH_WORKERS;
+
+/// Compresses many in-memory inputs in parallel.
+///
+/// Each input is compressed with [`compress`] and the same `options`, so
+/// every successful result keeps that input's format, is never larger than
+/// that input, and is lossless unless `options` selects [`Mode::Lossy`].
+/// For the same bytes and options, each result equals what [`compress`]
+/// returns.
+///
+/// # Results
+///
+/// The returned vector has one entry per input, in the same order. Each
+/// entry is `Ok(Output)` or the [`Error`] that [`compress`] would return
+/// for that input. A failure on one input never stops the others, and an
+/// empty `inputs` returns an empty vector.
+///
+/// # Workers
+///
+/// `workers` is the number of threads that share the work, counting the
+/// calling thread. `0` is treated as `1` (no extra threads). The count is
+/// also capped at the number of inputs and at [`MAX_BATCH_WORKERS`], so a
+/// batch never starts an unbounded number of threads. All worker threads
+/// are joined before the function returns.
+///
+/// # Examples
+///
+/// ```
+/// use filecompact::{compress_batch, Options};
+///
+/// let png = std::fs::read("photo.png").unwrap_or_default();
+/// let inputs: Vec<&[u8]> = vec![&png, b"not a supported file"];
+/// let results = compress_batch(&inputs, &Options::default(), 2);
+///
+/// assert_eq!(results.len(), 2);
+/// assert!(results[1].is_err()); // the bad file does not stop the others
+/// ```
+pub fn compress_batch<T: AsRef<[u8]> + Sync>(
+    inputs: &[T],
+    options: &Options,
+    workers: usize,
+) -> Vec<Result<Output, Error>> {
+    application::batch::compress_batch(inputs, options, workers)
+}

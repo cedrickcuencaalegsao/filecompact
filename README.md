@@ -139,6 +139,46 @@ It follows the same rules as `compress()`: the output keeps the input's format, 
 
 Memory stays bounded by `max_input_bytes`: reading stops as soon as the input passes the limit, even if the reader never ends. The decompressed size and image dimension limits are enforced exactly as for `compress()`. Nothing is written if compression fails. Read and write failures are returned as `StreamError::Io`; every other failure is `StreamError::Compression` with the same `Error` that `compress()` would return.
 
+## Batch API
+
+`compress_batch` compresses many in-memory inputs in parallel and returns one result per input, in the same order:
+
+```rust
+use filecompact::{compress_batch, Options};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let inputs: Vec<Vec<u8>> = ["a.png", "b.jpg", "c.pdf"]
+        .iter()
+        .map(std::fs::read)
+        .collect::<Result<_, _>>()?;
+
+    // Use up to 4 worker threads (the calling thread counts as one).
+    let results = compress_batch(&inputs, &Options::default(), 4);
+
+    for (name, result) in ["a.png", "b.jpg", "c.pdf"].iter().zip(&results) {
+        match result {
+            Ok(output) => {
+                std::fs::write(format!("{name}.min"), &output.data)?;
+                println!(
+                    "{name}: {} -> {} bytes (changed: {})",
+                    output.original_size, output.compressed_size, output.changed
+                );
+            }
+            Err(err) => eprintln!("{name}: {err}"),
+        }
+    }
+    Ok(())
+}
+```
+
+Each input goes through the same pipeline as `compress()`, so each successful result keeps that input's format, is never larger than that input, and is lossless unless `Mode::Lossy` is set. For the same bytes and options, each result equals what `compress()` returns.
+
+Every item gets its own result: `Ok(Output)` or the `Error` that `compress()` would return for that input. One file's failure never stops the others. An empty input list returns an empty list.
+
+**Workers:** `workers` is the number of threads that share the work, counting the calling thread. `0` is treated as `1`, so the batch runs on the calling thread only. The count is also capped at the number of inputs and at `MAX_BATCH_WORKERS` (256), so a batch never starts an unbounded number of threads. Inputs are handed out to workers one at a time, so a slow file does not leave other workers idle. The call returns only after every worker has finished.
+
+The batch API works on in-memory inputs (`&[u8]`, `Vec<u8>`, or anything else that implements `AsRef<[u8]> + Sync`). Reading and writing files stays with the caller. The command-line tool still compresses one file at a time.
+
 ## Cargo features
 
 | Feature  | Enables                                      |

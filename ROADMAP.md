@@ -64,10 +64,10 @@ These were listed as later ideas. Each one is now a milestone, to be done in thi
 
 ## Milestone 8: Batch processing in parallel
 
-- [ ] Compress many files in parallel, with a configurable worker count
-- [ ] Keep one file's failure from stopping the rest, and report each result
-- [ ] Preserve each file's format and the never-larger rule
-- [ ] Add tests for mixed formats, failures, and unchanged files
+- [x] Compress many files in parallel, with a configurable worker count
+- [x] Keep one file's failure from stopping the rest, and report each result
+- [x] Preserve each file's format and the never-larger rule
+- [x] Add tests for mixed formats, failures, and unchanged files
 
 ## Milestone 9: ODT, ODS and ODP
 
